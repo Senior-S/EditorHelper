@@ -15,6 +15,7 @@ using EditorHelper2.UI.Builders;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SDG.Unturned;
+using Steamworks;
 using UnityEngine;
 
 namespace EditorHelper2.Extensions.Menu;
@@ -40,6 +41,12 @@ public class MapConfigExtension : UIExtension, IExtension
 
     private static readonly FieldInfo? LevelInfoCachedLocalizationField = typeof(LevelInfo)
         .GetField("cachedLocalization", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly FieldInfo? LevelInfoTypeField = typeof(LevelInfo)
+        .GetField("_type", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly PropertyInfo? LevelInfoHashProperty = typeof(LevelInfo)
+        .GetProperty(nameof(LevelInfo.hash), BindingFlags.Instance | BindingFlags.Public);
 
     private static readonly HashSet<string> IgnoredFields = new(StringComparer.Ordinal)
     {
@@ -171,6 +178,8 @@ public class MapConfigExtension : UIExtension, IExtension
     private readonly Dictionary<int, string> _tipTexts = new();
 
     private LevelInfoConfigData _configData = new();
+    private ELevelType _levelType;
+    private byte[] _levelHash = [];
     private string _selectedSection = "General";
     private bool _active;
     private bool _isDirty;
@@ -355,6 +364,8 @@ public class MapConfigExtension : UIExtension, IExtension
     private void LoadConfig()
     {
         _configData = CloneConfig(_targetLevel?.configData) ?? new LevelInfoConfigData();
+        _levelType = _targetLevel?.type ?? ELevelType.SURVIVAL;
+        _levelHash = _targetLevel?.hash ?? [];
         _isDirty = false;
 
         try
@@ -389,16 +400,36 @@ public class MapConfigExtension : UIExtension, IExtension
             Directory.CreateDirectory(Path.GetDirectoryName(path) ?? CurrentMapPath);
             File.WriteAllText(path, JsonConvert.SerializeObject(CreateNonDefaultConfigJson(_configData), Formatting.Indented));
             SaveLocalizedTips();
+            SaveLevelType();
             ApplyToCurrentLevelInfo();
             _isDirty = false;
             UpdateSaveButtonText();
-            SetStatus("Saved Config.json and English.dat.");
+            SetStatus("Saved Config.json, English.dat, and Level.dat.");
         }
         catch (Exception ex)
         {
-            UnturnedLog.exception(ex, "[EditorHelper2] Failed to save map Config.json:");
-            SetStatus("Failed to save Config.json.");
+            UnturnedLog.exception(ex, "[EditorHelper2] Failed to save map configuration:");
+            SetStatus("Failed to save map configuration.");
         }
+    }
+
+    private void SaveLevelType()
+    {
+        Block source = ReadWrite.readBlock(LevelDataPath, useCloud: false, usePath: false, 0);
+        source.readByte();
+        CSteamID owner = source.readSteamID();
+        byte size = source.readByte();
+
+        Block destination = new();
+        destination.writeByte(SDG.Unturned.Level.SAVEDATA_VERSION);
+        destination.writeSteamID(owner);
+        destination.writeByte(size);
+        destination.writeByte((byte)_levelType);
+        ReadWrite.writeBlock(LevelDataPath, useCloud: false, usePath: false, destination);
+
+        LevelInfo savedLevel = SDG.Unturned.Level.ReadLevelInfo(CurrentMapPath, _targetLevel?.publishedFileId ?? 0)
+                               ?? throw new InvalidDataException($"Unable to reload map metadata from '{LevelDataPath}'.");
+        _levelHash = savedLevel.hash;
     }
 
     private void ApplyToCurrentLevelInfo()
@@ -425,6 +456,8 @@ public class MapConfigExtension : UIExtension, IExtension
             PropertyInfo? property = typeof(LevelInfo)
                 .GetProperty(nameof(LevelInfo.configData), BindingFlags.Instance | BindingFlags.Public);
             property?.GetSetMethod(nonPublic: true)?.Invoke(levelInfo, [_configData]);
+            LevelInfoTypeField?.SetValue(levelInfo, _levelType);
+            LevelInfoHashProperty?.GetSetMethod(nonPublic: true)?.Invoke(levelInfo, [_levelHash]);
             InvalidateLevelInfoLocalization(levelInfo);
         }
         catch (Exception ex)
@@ -454,6 +487,11 @@ public class MapConfigExtension : UIExtension, IExtension
             field.SetValue(_configData, CloneValue(field.GetValue(defaults)));
         }
 
+        if (_selectedSection == "General")
+        {
+            _levelType = ELevelType.SURVIVAL;
+        }
+
         SetStatus($"Reset {_selectedSection} to defaults.");
     }
 
@@ -465,6 +503,11 @@ public class MapConfigExtension : UIExtension, IExtension
         RebuildSectionButtons();
 
         float offsetY = 0f;
+        if (_selectedSection == "General")
+        {
+            offsetY += AddMapTypeRow(offsetY);
+        }
+
         foreach (FieldInfo field in GetSectionFields(_selectedSection))
         {
             offsetY += AddFieldRow(field, offsetY);
@@ -472,6 +515,51 @@ public class MapConfigExtension : UIExtension, IExtension
 
         _scrollView.ContentSizeOffset = new Vector2(0f, offsetY);
         _isRebuilding = false;
+    }
+
+    private float AddMapTypeRow(float offsetY)
+    {
+        UIBuilder builder = new(0f, RowHeight);
+        builder.SetOffsetHorizontal(8f)
+            .SetOffsetVertical(offsetY)
+            .SetSizeHorizontal(-360f)
+            .SetScaleHorizontal(1f)
+            .SetText("Map Type");
+
+        ISleekLabel label = builder.BuildLabel(TextAnchor.MiddleLeft);
+        _scrollView.AddChild(label);
+        _fieldRows.Add(label);
+
+        Array levelTypes = Enum.GetValues(typeof(ELevelType));
+        GUIContent[] states = new GUIContent[levelTypes.Length];
+        for (int i = 0; i < levelTypes.Length; i++)
+        {
+            object levelType = levelTypes.GetValue(i);
+            states[i] = new GUIContent(Enum.GetName(typeof(ELevelType), levelType) ?? levelType.ToString());
+        }
+
+        SleekButtonState stateButton = new(states);
+        stateButton.PositionOffset_X = -340f;
+        stateButton.PositionOffset_Y = offsetY + 2f;
+        stateButton.PositionScale_X = 1f;
+        stateButton.SizeOffset_X = 330f;
+        stateButton.SizeOffset_Y = 28f;
+        stateButton.tooltip = WrapTooltipText("Map Type\nPath: Level.dat/Type\nOptions: SURVIVAL, HORDE, ARENA\nControls the gameplay mode used when loading this map.");
+        stateButton.state = GetEnumStateIndex(levelTypes, _levelType);
+        stateButton.onSwappedState += (_, state) =>
+        {
+            if (_isRebuilding)
+            {
+                return;
+            }
+
+            _levelType = (ELevelType)levelTypes.GetValue(state);
+            MarkDirty();
+        };
+
+        _scrollView.AddChild(stateButton);
+        _fieldRows.Add(stateButton);
+        return RowHeight;
     }
 
     private float AddFieldRow(FieldInfo field, float offsetY)
@@ -1385,6 +1473,8 @@ public class MapConfigExtension : UIExtension, IExtension
     private string CurrentMapPath => _targetLevel?.path ?? SDG.Unturned.Level.info.path;
 
     private string ConfigPath => Path.Combine(CurrentMapPath, "Config.json");
+
+    private string LevelDataPath => Path.Combine(CurrentMapPath, "Level.dat");
 
     private string LocalizationPath => Path.Combine(CurrentMapPath, "English.dat");
 
