@@ -119,6 +119,33 @@ public static class CinematicModeUtility
     }
 
     /// <summary>
+    /// Applies the graphics options exposed by the cinematic controls and refreshes loaded visibility when whole-map rendering changes.
+    /// </summary>
+    /// <param name="cinematicMode">Cinematic rendering should be enabled.</param>
+    /// <param name="windEnabled">Wind effects are enabled.</param>
+    /// <param name="filmGrain">Film grain is enabled.</param>
+    /// <param name="sunShaftsQuality" />
+    /// <param name="lightingQuality" />
+    /// <param name="waterQuality" />
+    /// <param name="reason">The reason passed to <see cref="GraphicsSettings.apply"/>.</param>
+    public static void ApplyGraphicsSettings(bool cinematicMode, bool windEnabled, bool filmGrain,
+        EGraphicQuality sunShaftsQuality, EGraphicQuality lightingQuality, EGraphicQuality waterQuality, 
+        string reason)
+    {
+        GraphicsSettings.IsWindEnabled = windEnabled;
+        GraphicsSettings.filmGrain = filmGrain;
+        GraphicsSettings.sunShaftsQuality = sunShaftsQuality;
+        GraphicsSettings.lightingQuality = lightingQuality;
+        GraphicsSettings.waterQuality = waterQuality;
+        bool changedCinematicMode = cinematicMode != GraphicsSettings.WantsCinematicMode && TrySetCinematicMode(cinematicMode);
+        GraphicsSettings.apply(reason);
+        if (changedCinematicMode)
+        {
+            RefreshLoadedVisibility(cinematicMode);
+        }
+    }
+
+    /// <summary>
     /// Finds a quality value in the supplied control states.
     /// </summary>
     /// <param name="qualities">The available quality states.</param>

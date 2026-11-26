@@ -5,6 +5,7 @@ using EditorHelper2.common.API.Interfaces;
 using EditorHelper2.common.Helpers;
 using EditorHelper2.Helpers;
 using EditorHelper2.UI.Builders;
+using System.Runtime.Serialization;
 using SDG.Unturned;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -51,6 +52,7 @@ public class CinematicModeExtension : UIExtension, IExtension
     private ISleekButton? _openCinematicButton;
     private SleekFullscreenBox? _cinematicContainer;
     private ISleekButton? _backButton;
+    private ISleekToggle? _rememberToggle;
     private ISleekToggle? _cinematicToggle;
     private SleekButtonState? _weatherButton;
     private ISleekSlider? _moonSlider;
@@ -90,7 +92,9 @@ public class CinematicModeExtension : UIExtension, IExtension
     private CinematicCameraSmoothingBehaviour? _smoothCameraBehaviour;
     private GameObject? _watermarkObject;
     private CinematicWatermarkRenderer? _watermarkRenderer;
+    private Settings? _restoreSettings;
     private bool _active;
+    private bool _isRememberEnabled;
     private bool _isRefreshing;
     private bool _isWatermarkEnabled = true;
     private string _watermarkText = "EditorHelper2";
@@ -104,7 +108,6 @@ public class CinematicModeExtension : UIExtension, IExtension
     {
         _instance = this;
         Initialize();
-        MapEditorConfigHelper.RegisterExtensionSettings(ConfigSection, CaptureSettings, ApplySettings);
     }
 
     public static bool IsOpen => _instance?._active == true;
@@ -117,6 +120,20 @@ public class CinematicModeExtension : UIExtension, IExtension
     public static void CloseForEditorTabSwitch()
     {
         _instance?.CloseCinematicTab();
+    }
+
+    public static void SwapLightingForMapSave()
+    {
+        Settings? restoreSettings = _instance?._restoreSettings;
+        if (restoreSettings == null)
+        {
+            return;
+        }
+
+        (LevelLighting.moon, restoreSettings.Moon) = (restoreSettings.Moon, LevelLighting.moon);
+        (LevelLighting.time, restoreSettings.Time) = (restoreSettings.Time, LevelLighting.time);
+        (LevelLighting.snowLevel, restoreSettings.SnowLevel) = (restoreSettings.SnowLevel, LevelLighting.snowLevel);
+        (LevelLighting.seaLevel, restoreSettings.SeaLevel) = (restoreSettings.SeaLevel, LevelLighting.seaLevel);
     }
 
     public void Initialize()
@@ -296,6 +313,10 @@ public class CinematicModeExtension : UIExtension, IExtension
         _backButton.OnClicked += OnClickedBackButton;
         _cinematicContainer.AddChild(_backButton);
 
+        AddRowLabel(builder, "Remember Settings", -50f, "Saves these cinematic settings to the map config when closing and applies them the next time the tab opens.", anchorVertical: 1f);
+        _rememberToggle = CreateToggle(builder, -50f, "Remember cinematic settings for this map.", anchorVertical: 1f);
+        _rememberToggle.OnValueChanged += OnRememberToggleChanged;
+
         AddWatermarkSettingsPanel(builder);
         _watermarkObject = new GameObject("EditorHelper2 Cinematic Watermark");
         Object.DontDestroyOnLoad(_watermarkObject);
@@ -303,7 +324,7 @@ public class CinematicModeExtension : UIExtension, IExtension
         ApplyWatermarkSettings();
     }
 
-    private void AddRowLabel(UIBuilder builder, string text, float y, string tooltip, bool useLeftColumn = false)
+    private void AddRowLabel(UIBuilder builder, string text, float y, string tooltip, bool useLeftColumn = false, float anchorVertical = 0f)
     {
         builder.ResetProperties()
             .SetSizeHorizontal(useLeftColumn ? LeftLabelWidth : RightLabelWidth)
@@ -311,6 +332,7 @@ public class CinematicModeExtension : UIExtension, IExtension
             .SetOffsetHorizontal(useLeftColumn ? LeftLabelX : RightLabelX)
             .SetOffsetVertical(y)
             .SetAnchorHorizontal(useLeftColumn ? 0f : 1f)
+            .SetAnchorVertical(anchorVertical)
             .SetText(text);
         ISleekBox label = builder.BuildBox();
         label.FontSize = ESleekFontSize.Small;
@@ -318,14 +340,15 @@ public class CinematicModeExtension : UIExtension, IExtension
         _cinematicContainer!.AddChild(label);
     }
 
-    private ISleekToggle CreateToggle(UIBuilder builder, float y, string tooltip, bool useLeftColumn = false)
+    private ISleekToggle CreateToggle(UIBuilder builder, float y, string tooltip, bool useLeftColumn = false, float anchorVertical = 0f)
     {
         builder.ResetProperties()
             .SetSizeHorizontal(40f)
             .SetSizeVertical(40f)
             .SetOffsetHorizontal(useLeftColumn ? LeftControlX : RightControlX)
             .SetOffsetVertical(y - 5f)
-            .SetAnchorHorizontal(useLeftColumn ? 0f : 1f);
+            .SetAnchorHorizontal(useLeftColumn ? 0f : 1f)
+            .SetAnchorVertical(anchorVertical);
         ISleekToggle toggle = builder.BuildToggle(tooltip);
         _cinematicContainer!.AddChild(toggle);
         return toggle;
@@ -484,8 +507,15 @@ public class CinematicModeExtension : UIExtension, IExtension
         }
 
         _active = true;
+        _restoreSettings = CaptureSettings();
+        Settings savedSettings = MapEditorConfigHelper.GetExtensionSettings<Settings>(ConfigSection);
+        _isRememberEnabled = savedSettings.RememberSettings;
+        if (_isRememberEnabled)
+        {
+            ApplySettings(savedSettings);
+        }
+
         RefreshAllControls();
-        RefreshWatermarkVisibility();
         _cinematicContainer?.AnimateIntoView();
     }
 
@@ -497,6 +527,10 @@ public class CinematicModeExtension : UIExtension, IExtension
         }
 
         _active = false;
+        MapEditorConfigHelper.SetExtensionSettings(ConfigSection, _isRememberEnabled ? CaptureSettings() : (object)new { RememberSettings = false });
+        MapEditorConfigHelper.Save(captureRegisteredSettings: false);
+        ApplySettings(_restoreSettings!);
+        _restoreSettings = null;
         _cinematicContainer?.AnimateOutOfView(1f, 0f);
         RefreshWatermarkVisibility();
     }
@@ -515,6 +549,11 @@ public class CinematicModeExtension : UIExtension, IExtension
     private void RefreshAllControls()
     {
         _isRefreshing = true;
+
+        if (_rememberToggle != null)
+        {
+            _rememberToggle.Value = _isRememberEnabled;
+        }
 
         if (_cinematicToggle != null)
         {
@@ -677,6 +716,14 @@ public class CinematicModeExtension : UIExtension, IExtension
         RefreshWatermarkVisibility();
     }
 
+    private void OnRememberToggleChanged(ISleekToggle toggle, bool value)
+    {
+        if (!_isRefreshing)
+        {
+            _isRememberEnabled = value;
+        }
+    }
+
     private void OnCinematicToggleChanged(ISleekToggle toggle, bool value)
     {
         if (_isRefreshing)
@@ -693,7 +740,6 @@ public class CinematicModeExtension : UIExtension, IExtension
 
         GraphicsSettings.apply("EditorHelper2 cinematic mode toggle");
         CinematicModeUtility.RefreshLoadedVisibility(value);
-        RefreshWatermarkVisibility();
     }
 
     private void OnWeatherStateChanged(SleekButtonState button, int index)
@@ -1113,7 +1159,7 @@ public class CinematicModeExtension : UIExtension, IExtension
             return;
         }
 
-        _watermarkRenderer.IsVisible = _isWatermarkEnabled && (_active || GraphicsSettings.WantsCinematicMode);
+        _watermarkRenderer.IsVisible = _isWatermarkEnabled && _active;
     }
 
     private void ApplyWatermarkSettings()
@@ -1175,7 +1221,6 @@ public class CinematicModeExtension : UIExtension, IExtension
 
     public void Dispose()
     {
-        MapEditorConfigHelper.UnregisterExtensionSettings(ConfigSection);
         CloseCinematicTab();
 
         if (_openCinematicButton != null)
@@ -1189,6 +1234,11 @@ public class CinematicModeExtension : UIExtension, IExtension
         {
             _backButton.OnClicked -= OnClickedBackButton;
             _backButton = null;
+        }
+
+        if (_rememberToggle != null)
+        {
+            _rememberToggle.OnValueChanged -= OnRememberToggleChanged;
         }
 
         if (_cinematicToggle != null)
@@ -1393,7 +1443,7 @@ public class CinematicModeExtension : UIExtension, IExtension
         EnsureSmoothCameraBehaviour();
         return new Settings
         {
-            WeatherMode = (int)CinematicModeUtility.GetCurrentWeatherMode(),
+            RememberSettings = _isRememberEnabled,
             FieldOfView = _smoothCameraBehaviour?.TargetFov ?? OptionsSettings.DesiredVerticalFieldOfView,
             Roll = _smoothCameraBehaviour?.RollDegrees ?? 0f,
             DepthOfFieldEnabled = _smoothCameraBehaviour?.IsDepthOfFieldEnabled == true,
@@ -1420,6 +1470,19 @@ public class CinematicModeExtension : UIExtension, IExtension
     private void ApplySettings(Settings settings)
     {
         SetWeatherMode((CinematicWeatherMode)Mathf.Clamp(settings.WeatherMode, 0, 3));
+        LevelLighting.moon = (byte)Mathf.Min(settings.Moon, LevelLighting.MOON_CYCLES - 1);
+        LevelLighting.time = Mathf.Clamp01(settings.Time);
+        LevelLighting.snowLevel = Mathf.Clamp01(settings.SnowLevel);
+        LevelLighting.seaLevel = Mathf.Clamp01(settings.SeaLevel);
+        LevelLighting.MarkParticleCloudsNeedRestart();
+        CinematicModeUtility.ApplyGraphicsSettings(
+            settings.CinematicMode,
+            settings.WindEnabled,
+            settings.FilmGrainEnabled,
+            settings.SunShaftsQuality,
+            settings.LightingQuality,
+            settings.WaterQuality,
+            "EditorHelper2 cinematic settings");
         EnsureSmoothCameraBehaviour();
         if (_smoothCameraBehaviour != null)
         {
@@ -1445,12 +1508,22 @@ public class CinematicModeExtension : UIExtension, IExtension
         _watermarkPositionY = Mathf.Clamp01(settings.WatermarkPositionY);
         _watermarkRotation = Mathf.Clamp(settings.WatermarkRotation, WatermarkRotationMin, WatermarkRotationMax);
         _watermarkScale = Mathf.Clamp(settings.WatermarkScale, WatermarkScaleMin, WatermarkScaleMax);
-        RefreshAllControls();
     }
-
+    
     private sealed class Settings
     {
-        public int WeatherMode { get; set; }
+        public bool RememberSettings { get; set; }
+        public int WeatherMode { get; set; } = (int)CinematicModeUtility.GetCurrentWeatherMode();
+        public byte Moon { get; set; } = LevelLighting.moon;
+        public float Time { get; set; } = LevelLighting.time;
+        public float SnowLevel { get; set; } = LevelLighting.snowLevel;
+        public float SeaLevel { get; set; } = LevelLighting.seaLevel;
+        public bool CinematicMode { get; set; } = GraphicsSettings.WantsCinematicMode;
+        public bool WindEnabled { get; set; } = GraphicsSettings.IsWindEnabled;
+        public bool FilmGrainEnabled { get; set; } = GraphicsSettings.filmGrain;
+        public EGraphicQuality SunShaftsQuality { get; set; } = GraphicsSettings.sunShaftsQuality;
+        public EGraphicQuality LightingQuality { get; set; } = GraphicsSettings.lightingQuality;
+        public EGraphicQuality WaterQuality { get; set; } = GraphicsSettings.waterQuality;
         public float FieldOfView { get; set; } = 60f;
         public float Roll { get; set; }
         public bool DepthOfFieldEnabled { get; set; }
@@ -1471,6 +1544,12 @@ public class CinematicModeExtension : UIExtension, IExtension
         public float WatermarkPositionY { get; set; } = 0.92f;
         public float WatermarkRotation { get; set; }
         public float WatermarkScale { get; set; } = 1f;
+        
+        [OnDeserializing]
+        private void OnDeserializing(StreamingContext context)
+        {
+            RememberSettings = true;
+        }
     }
 
     private sealed class CinematicCameraSmoothingBehaviour : MonoBehaviour

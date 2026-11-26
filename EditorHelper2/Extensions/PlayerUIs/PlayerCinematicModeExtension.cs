@@ -1,10 +1,10 @@
-using System;
 using System.Collections.Generic;
 using DanielWillett.UITools.API.Extensions;
 using DanielWillett.UITools.API.Extensions.Members;
 using EditorHelper2.common.API.Attributes;
 using EditorHelper2.common.API.Interfaces;
 using EditorHelper2.common.Helpers;
+using EditorHelper2.Helpers;
 using SDG.Unturned;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -18,6 +18,7 @@ namespace EditorHelper2.Extensions.PlayerUIs;
 [EHExtension("In-Game Cinematic Mode", "Senior S", alwaysEnabled: true)]
 public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
 {
+    private const string ConfigSection = "PlayerCinematic";
     private const float FovMin = 20f;
     private const float FovMax = 120f;
     private const float RollMin = -45f;
@@ -69,12 +70,14 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
     private SleekButtonState? _lightingButton;
     private SleekButtonState? _waterButton;
     private ISleekButton? _exitButton;
+    private ISleekToggle? _rememberToggle;
     private GameObject? _cameraOverrideObject;
     private CameraOverrideBehaviour? _cameraOverrideBehaviour;
     private CinematicRestoreState? _restoreState;
     private bool _modeActive;
     private bool _panelVisible;
     private bool _isRefreshing;
+    private bool _isRememberEnabled;
     private bool _observedFreecamActive;
     private float _targetFov = 60f;
     private float _targetRoll;
@@ -340,14 +343,20 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
         _exitButton.OnClicked += OnExitClicked;
         _cinematicContainer.AddChild(_exitButton);
         _interactiveElements.Add(_exitButton);
+
+        AddLabel("Remember settings", -55f, positionScaleY: 1f);
+        _rememberToggle = CreateToggle(-55f, positionScaleY: 1f);
+        _rememberToggle.TooltipText = "Save these cinematic settings to the map config when exiting and apply them the next time cinematic mode opens.";
+        _rememberToggle.OnValueChanged += OnRememberChanged;
     }
 
-    private void AddLabel(string text, float y, bool useLeftColumn = false)
+    private void AddLabel(string text, float y, bool useLeftColumn = false, float positionScaleY = 0f)
     {
         ISleekBox label = Glazier.Get().CreateBox();
         label.PositionOffset_X = useLeftColumn ? LeftLabelX : RightLabelX;
         label.PositionOffset_Y = y;
         label.PositionScale_X = useLeftColumn ? 0f : 1f;
+        label.PositionScale_Y = positionScaleY;
         label.SizeOffset_X = LabelWidth;
         label.SizeOffset_Y = 30f;
         label.Text = text;
@@ -357,12 +366,13 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
         _cinematicContainer!.AddChild(label);
     }
 
-    private ISleekToggle CreateToggle(float y, bool useLeftColumn = false)
+    private ISleekToggle CreateToggle(float y, bool useLeftColumn = false, float positionScaleY = 0f)
     {
         ISleekToggle toggle = Glazier.Get().CreateToggle();
         toggle.PositionOffset_X = useLeftColumn ? LeftControlX : RightControlX;
         toggle.PositionOffset_Y = y - 5f;
         toggle.PositionScale_X = useLeftColumn ? 0f : 1f;
+        toggle.PositionScale_Y = positionScaleY;
         toggle.SizeOffset_X = 40f;
         toggle.SizeOffset_Y = 40f;
         _cinematicContainer!.AddChild(toggle);
@@ -442,6 +452,12 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
         _cameraOverrideBehaviour?.CaptureCameraState();
         _modeActive = true;
         _isCameraInputCaptured = false;
+        Settings savedSettings = MapEditorConfigHelper.GetExtensionSettings<Settings>(ConfigSection);
+        _isRememberEnabled = savedSettings.RememberSettings;
+        if (_isRememberEnabled)
+        {
+            ApplySettings(savedSettings);
+        }
 
         PlayerLifeUI.close();
         RefreshControls();
@@ -460,6 +476,8 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
             return;
         }
 
+        MapEditorConfigHelper.SetExtensionSettings(ConfigSection, _isRememberEnabled ? CaptureSettings() : (object)new { RememberSettings = false });
+        MapEditorConfigHelper.Save(captureRegisteredSettings: false);
         _modeActive = false;
         _panelVisible = false;
         _isCameraInputCaptured = false;
@@ -473,6 +491,11 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
     private void RefreshControls()
     {
         _isRefreshing = true;
+        if (_rememberToggle != null)
+        {
+            _rememberToggle.Value = _isRememberEnabled;
+        }
+
         if (_cinematicToggle != null)
         {
             _cinematicToggle.Value = GraphicsSettings.WantsCinematicMode;
@@ -666,6 +689,14 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
         else
         {
             _postProcessOverrides.Reset();
+        }
+    }
+
+    private void OnRememberChanged(ISleekToggle toggle, bool value)
+    {
+        if (!_isRefreshing)
+        {
+            _isRememberEnabled = value;
         }
     }
 
@@ -1055,6 +1086,11 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
             _exitButton.OnClicked -= OnExitClicked;
         }
 
+        if (_rememberToggle != null)
+        {
+            _rememberToggle.OnValueChanged -= OnRememberChanged;
+        }
+
         if (_cinematicContainer != null)
         {
             _playerContainer?.RemoveChild(_cinematicContainer);
@@ -1066,6 +1102,72 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
         }
 
         _interactiveElements.Clear();
+    }
+
+    private Settings CaptureSettings()
+    {
+        return new Settings
+        {
+            RememberSettings = _isRememberEnabled,
+            WeatherMode = _targetWeather,
+            Moon = _targetMoon,
+            Time = _targetTime,
+            SnowLevel = _targetSnowLevel,
+            SeaLevel = _targetSeaLevel,
+            FieldOfView = _targetFov,
+            Roll = _targetRoll,
+            DepthOfFieldEnabled = _isDepthOfFieldEnabled,
+            DepthOfFieldFocusDistance = _depthOfFieldFocus,
+            DepthOfFieldAperture = _depthOfFieldAperture,
+            Vignette = _vignette,
+            Exposure = _exposure,
+            Contrast = _contrast,
+            Saturation = _saturation,
+            Temperature = _temperature,
+            Tint = _tint,
+            SmoothCameraEnabled = Player.LocalPlayer?.look.isSmoothing == true,
+            CinematicMode = GraphicsSettings.WantsCinematicMode,
+            WindEnabled = GraphicsSettings.IsWindEnabled,
+            FilmGrainEnabled = GraphicsSettings.filmGrain,
+            SunShaftsQuality = GraphicsSettings.sunShaftsQuality,
+            LightingQuality = GraphicsSettings.lightingQuality,
+            WaterQuality = GraphicsSettings.waterQuality
+        };
+    }
+
+    private void ApplySettings(Settings settings)
+    {
+        _targetWeather = (CinematicWeatherMode)Mathf.Clamp((int)settings.WeatherMode, 0, 3);
+        _targetMoon = (byte)Mathf.Min(settings.Moon, LevelLighting.MOON_CYCLES - 1);
+        _targetTime = Mathf.Clamp01(settings.Time);
+        _targetSnowLevel = Mathf.Clamp01(settings.SnowLevel);
+        _targetSeaLevel = Mathf.Clamp01(settings.SeaLevel);
+        _targetFov = Mathf.Clamp(settings.FieldOfView, FovMin, FovMax);
+        _targetRoll = Mathf.Clamp(settings.Roll, RollMin, RollMax);
+        _isDepthOfFieldEnabled = settings.DepthOfFieldEnabled;
+        _depthOfFieldFocus = Mathf.Clamp(settings.DepthOfFieldFocusDistance, DofFocusMin, DofFocusMax);
+        _depthOfFieldAperture = Mathf.Clamp(settings.DepthOfFieldAperture, DofApertureMin, DofApertureMax);
+        _vignette = Mathf.Clamp(settings.Vignette, 0f, VignetteMax);
+        _exposure = Mathf.Clamp(settings.Exposure, ExposureMin, ExposureMax);
+        _contrast = Mathf.Clamp(settings.Contrast, GradeMin, GradeMax);
+        _saturation = Mathf.Clamp(settings.Saturation, GradeMin, GradeMax);
+        _temperature = Mathf.Clamp(settings.Temperature, GradeMin, GradeMax);
+        _tint = Mathf.Clamp(settings.Tint, GradeMin, GradeMax);
+        if (Player.LocalPlayer != null)
+        {
+            Player.LocalPlayer.look.isSmoothing = settings.SmoothCameraEnabled;
+        }
+
+        CinematicModeUtility.ApplyGraphicsSettings(
+            settings.CinematicMode,
+            settings.WindEnabled,
+            settings.FilmGrainEnabled,
+            settings.SunShaftsQuality,
+            settings.LightingQuality,
+            settings.WaterQuality,
+            "EditorHelper2 player cinematic settings");
+        ApplyEnvironmentOverrides();
+        LevelLighting.MarkParticleCloudsNeedRestart();
     }
 
     private sealed class CameraOverrideBehaviour : MonoBehaviour
@@ -1107,6 +1209,34 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
         {
             Owner?.ApplyCameraOverrides();
         }
+    }
+
+    private sealed class Settings
+    {
+        public bool RememberSettings { get; set; }
+        public CinematicWeatherMode WeatherMode { get; set; }
+        public byte Moon { get; set; }
+        public float Time { get; set; }
+        public float SnowLevel { get; set; }
+        public float SeaLevel { get; set; }
+        public float FieldOfView { get; set; } = 60f;
+        public float Roll { get; set; }
+        public bool DepthOfFieldEnabled { get; set; }
+        public float DepthOfFieldFocusDistance { get; set; } = 25f;
+        public float DepthOfFieldAperture { get; set; } = 5.6f;
+        public float Vignette { get; set; }
+        public float Exposure { get; set; }
+        public float Contrast { get; set; }
+        public float Saturation { get; set; }
+        public float Temperature { get; set; }
+        public float Tint { get; set; }
+        public bool SmoothCameraEnabled { get; set; }
+        public bool CinematicMode { get; set; }
+        public bool WindEnabled { get; set; }
+        public bool FilmGrainEnabled { get; set; }
+        public EGraphicQuality SunShaftsQuality { get; set; }
+        public EGraphicQuality LightingQuality { get; set; }
+        public EGraphicQuality WaterQuality { get; set; }
     }
 
     private sealed class CinematicRestoreState
@@ -1169,17 +1299,14 @@ public sealed class PlayerCinematicModeExtension : UIExtension, IExtension
             LevelLighting.SetActiveWeatherAsset(ActiveWeather, WeatherBlendAlpha, WeatherNetId);
             LevelLighting.MarkParticleCloudsNeedRestart();
 
-            GraphicsSettings.IsWindEnabled = WindEnabled;
-            GraphicsSettings.filmGrain = FilmGrainEnabled;
-            GraphicsSettings.sunShaftsQuality = SunShaftsQuality;
-            GraphicsSettings.lightingQuality = LightingQuality;
-            GraphicsSettings.waterQuality = WaterQuality;
-            bool restoredCinematicMode = CinematicModeUtility.TrySetCinematicMode(CinematicModeEnabled);
-            GraphicsSettings.apply("EditorHelper2 restore player cinematic graphics");
-            if (restoredCinematicMode)
-            {
-                CinematicModeUtility.RefreshLoadedVisibility(CinematicModeEnabled);
-            }
+            CinematicModeUtility.ApplyGraphicsSettings(
+                CinematicModeEnabled,
+                WindEnabled,
+                FilmGrainEnabled,
+                SunShaftsQuality,
+                LightingQuality,
+                WaterQuality,
+                "EditorHelper2 restore player cinematic graphics");
 
             if (Player.LocalPlayer != null)
             {

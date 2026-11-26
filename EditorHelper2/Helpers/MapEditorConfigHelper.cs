@@ -24,12 +24,12 @@ public static class MapEditorConfigHelper
     private static bool _canSave;
 
     /// <summary>
-    /// Gets whether configuration is available for the current editor map.
+    /// Gets whether configuration is available for the current map.
     /// </summary>
     public static bool IsLoaded => _filePath != null && _canSave;
 
     /// <summary>
-    /// Gets the path of the current map configuration file, or <see langword="null"/> outside the editor.
+    /// Gets the path of the current map configuration file, or <see langword="null"/> when no map is loaded.
     /// </summary>
     public static string? FilePath => _filePath;
 
@@ -52,7 +52,11 @@ public static class MapEditorConfigHelper
             return;
         }
 
-        Save();
+        if (Level.isEditor)
+        {
+            Save();
+        }
+
         Level.onLevelLoaded -= OnLevelLoaded;
         Level.onLevelExited -= OnLevelExited;
         ClearCurrentMap();
@@ -95,7 +99,7 @@ public static class MapEditorConfigHelper
     /// <typeparam name="T">The serializable settings type.</typeparam>
     /// <param name="extensionId">A stable identifier owned by the extension.</param>
     /// <param name="settings">The settings to store.</param>
-    /// <returns><see langword="true"/> when a current editor map accepted the settings.</returns>
+    /// <returns><see langword="true"/> when a current map accepted the settings.</returns>
     public static bool SetExtensionSettings<T>(string extensionId, T settings)
     {
         ValidateExtensionId(extensionId);
@@ -183,7 +187,10 @@ public static class MapEditorConfigHelper
     /// <summary>
     /// Writes pending settings to the current map's Editor folder.
     /// </summary>
-    public static void Save()
+    /// <param name="captureRegisteredSettings">
+    /// Whether registered extensions are captured first. When <see langword="false"/>, only sections already stored in memory are written.
+    /// </param>
+    public static void Save(bool captureRegisteredSettings = true)
     {
         if (!IsLoaded && !TryLoadCurrentMap(applySettings: false))
         {
@@ -195,7 +202,10 @@ public static class MapEditorConfigHelper
             return;
         }
 
-        CaptureRegisteredSettings();
+        if (captureRegisteredSettings)
+        {
+            CaptureRegisteredSettings();
+        }
 
         try
         {
@@ -230,7 +240,7 @@ public static class MapEditorConfigHelper
 
     private static bool TryLoadCurrentMap(bool applySettings)
     {
-        if (!Level.isEditor || Level.info == null)
+        if (Level.info == null)
         {
             return false;
         }
