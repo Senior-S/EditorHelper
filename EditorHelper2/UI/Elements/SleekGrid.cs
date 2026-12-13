@@ -172,7 +172,7 @@ public class SleekGrid<T> : SleekWrapper where T : class
         UpdateVisibleEntries();
     }
 
-    public void SetData(List<T> data)
+    public void SetData(List<T> data, bool scrollToTop = false)
     {
         DestroyAllVisibleEntries();
 
@@ -183,6 +183,22 @@ public class SleekGrid<T> : SleekWrapper where T : class
         _scrollBackground.SizeOffset_Y = ContentHeight;
 
         _visibleEntries = new(_data.Count);
+        if (scrollToTop) _verticalScrollView.ScrollToTop();
+        UpdateVisibleEntries();
+    }
+
+    public void Reveal(int index)
+    {
+        float viewport = _verticalScrollView.NormalizedViewportHeight;
+        if (viewport >= 1 || Columns == 0) return;
+
+        float top = _verticalScrollView.NormalizedVerticalPosition * (1 - viewport);
+        float row = index / Columns * (itemHeight + itemPadding) / ContentHeight;
+        float bottom = row + itemHeight / ContentHeight;
+        if (row >= top && bottom <= top + viewport) return;
+
+        float center = Mathf.Clamp((row + bottom) / 2, viewport / 2, 1 - viewport / 2);
+        _verticalScrollView.NormalizedStateCenter = new Vector2(0.5f, center);
         UpdateVisibleEntries();
     }
 

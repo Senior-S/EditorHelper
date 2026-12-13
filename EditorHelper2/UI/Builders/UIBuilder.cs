@@ -59,6 +59,15 @@ public class UIBuilder
     /// </summary>
     private string _text = string.Empty;
     
+    internal static void Place(ISleekElement parent, ISleekElement child, int x, int y, int width, int height)
+    {
+        child.PositionOffset_X = x;
+        child.PositionOffset_Y = y;
+        child.SizeOffset_X = width;
+        child.SizeOffset_Y = height;
+        parent.AddChild(child);
+    }
+
     /// <summary>
     /// Create a new UIBuilder for the creation of different UI elements
     /// Defaulting pivots to Left-Top

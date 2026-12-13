@@ -3,6 +3,7 @@ using EditorHelper2.Extensions.Editor.Dashboard;
 using EditorHelper2.Extensions.Editor.Pause;
 using EditorHelper2.Extensions.Level.Objects;
 using EditorHelper2.Loader;
+using EditorHelper2.Extensions.Spawns;
 using HarmonyLib;
 using JetBrains.Annotations;
 using SDG.Unturned;
@@ -20,6 +21,12 @@ public class EditorUIPatches
     [UsedImplicitly]
     private static bool PrefixUpdate()
     {
+        if (SpawnBrowser.Active is { } browser)
+        {
+            browser.HandleModalInput();
+            return false;
+        }
+
         if (CommandPaletteExtension.IsOpen)
         {
             CommandPaletteExtension.HandleModalInput();

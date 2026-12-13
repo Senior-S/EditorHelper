@@ -7,7 +7,7 @@ using UnityEngine.Rendering;
 
 namespace EditorHelper2.common.Helpers;
 
-public class IconStore
+public class IconStore : IDisposable
 {
     private readonly int _width, _height;
     private readonly Color[] _transparent;
@@ -93,6 +93,32 @@ public class IconStore
     public int RequestIcon(ResourceAsset resourceAsset, ItemIconReady callback) => RequestIconInternal(resourceAsset, callback);
     public int RequestIcon(FoliageInstancedMeshInfoAsset foliageAsset, ItemIconReady callback) => RequestIconInternal(foliageAsset, callback);
 
+    public void RequestSpawnIcon(Asset asset, ItemIconReady callback)
+    {
+        if (asset is VehicleRedirectorAsset { SpawnPaintColor: null, LoadPaintColor: null } redirect)
+            asset = redirect.TargetVehicle.Find();
+
+        RequestIconInternal(asset, callback);
+    }
+
+    public void ClearPending()
+    {
+        QueuedAssetIcons.Clear();
+        if (PendingModel != null) GameObject.Destroy(PendingModel.gameObject);
+        PendingModel = null;
+        PendingIconInfo = null;
+    }
+
+    public void Dispose()
+    {
+        ClearPending();
+        foreach (Texture2D icon in CachedIcons.Values)
+            if (icon != _transparentTexture) GameObject.Destroy(icon);
+        CachedIcons.Clear();
+        GameObject.Destroy(_transparentTexture);
+        if (_camera != null) GameObject.Destroy(_camera.gameObject);
+    }
+
     private int RequestIconInternal(Asset asset, ItemIconReady callback)
     {
         if (CachedIcons.TryGetValue(asset.GUID, out Texture2D? icon))
@@ -120,6 +146,62 @@ public class IconStore
 
         AssetIconHandle++;
         return iconInfo.Handle;
+    }
+
+    private readonly MaterialPropertyBlock _previewProperties = new();
+
+    private bool CreateSpawnPreview(Asset asset, out Transform? model)
+    {
+        VehicleRedirectorAsset? redirect = asset as VehicleRedirectorAsset;
+        VehicleAsset? vehicle = redirect?.TargetVehicle.Find() ?? asset as VehicleAsset;
+        if (asset is ItemAsset item)
+        {
+            model = ItemTool.getItem(item.id, 0, 100, item.getState(), false, item, true, null);
+        }
+        else
+        {
+            GameObject prefab = vehicle != null ? vehicle.GetOrLoadModel() : ((AnimalAsset)asset).client;
+            model = prefab == null ? null : GameObject.Instantiate(prefab, new Vector3(512f, -256f, 0f), Quaternion.identity).transform;
+        }
+
+        if (model == null) return false;
+        Layerer.relayer(model, LayerMasks.LARGE);
+        foreach (Renderer renderer in model.GetComponentsInChildren<Renderer>())
+        {
+            renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+            renderer.GetPropertyBlock(_previewProperties);
+            _previewProperties.SetFloat("_Glossiness", 0f);
+            _previewProperties.SetFloat("_Smoothness", 0f);
+            _previewProperties.SetFloat("_Metallic", 0f);
+            _previewProperties.SetColor("_SpecColor", Color.black);
+            renderer.SetPropertyBlock(_previewProperties);
+        }
+        if (vehicle == null) return true;
+        Color32? previewPaint = redirect?.SpawnPaintColor ?? redirect?.LoadPaintColor;
+        if (!previewPaint.HasValue && vehicle.DefaultPaintColors is { Count: > 0 } defaults)
+            previewPaint = defaults[0];
+
+        if (previewPaint is Color32 paint && vehicle.SupportsPaintColor)
+        {
+            foreach (PaintableVehicleSection section in vehicle.PaintableVehicleSections)
+            {
+                Renderer? renderer = model.Find(section.path)?.GetComponent<Renderer>();
+                if (renderer == null) continue;
+                renderer.GetPropertyBlock(_previewProperties);
+                _previewProperties.SetColor("_PaintColor", paint);
+                if (section.allMaterials)
+                    renderer.SetPropertyBlock(_previewProperties);
+                else if (section.materialIndex >= 0 && section.materialIndex < renderer.sharedMaterials.Length)
+                    renderer.SetPropertyBlock(_previewProperties, section.materialIndex);
+            }
+        }
+        model.Find("DepthMask")?.gameObject.SetActive(false);
+        if (model.Find("Rotors") is Transform rotors)
+        {
+            foreach (Transform rotor in rotors)
+                rotor.Find("Model_1")?.gameObject.SetActive(false);
+        }
+        return true;
     }
 
     private static bool CreateObjectAsset(ObjectAsset objectAsset, out Transform? model)
@@ -274,7 +356,7 @@ public class IconStore
 
         num *= (float)(_width + 16) / (float)_width;
         num2 *= (float)(_height + 16) / (float)_height;
-        float num4 = (float)_width / (float)_width;
+        float num4 = (float)_width / _height;
         float num5 = num / num2;
         float num6 = ((num5 > num4) ? (num5 / num4) : 1f);
         return num2 * num6;
@@ -287,6 +369,7 @@ public class IconStore
         bool repairAlphaFromColor = false
     )
     {
+        bool spawn = PendingIconInfo?.Asset is AnimalAsset or VehicleAsset or VehicleRedirectorAsset or ItemAsset;
         Bounds bounds = GetBounds(modelTransform);
 
         float distance = Mathf.Max(bounds.size.x, bounds.size.z);
@@ -306,7 +389,9 @@ public class IconStore
             _camera.transform.position = bounds.center + direction * distance + Vector3.up * height;
         }
 
-        _camera.transform.rotation = Quaternion.LookRotation((bounds.center - _camera.transform.position).normalized);
+        _camera.transform.rotation = PendingIconInfo?.Asset is ItemAsset && modelTransform.Find("Icon") is Transform icon
+            ? icon.rotation
+            : Quaternion.LookRotation((bounds.center - _camera.transform.position).normalized);
 
 
         int antiAliasing = SDG.Unturned.GraphicsSettings.IsItemIconAntiAliasingEnabled ? 4 : 1;
@@ -327,9 +412,9 @@ public class IconStore
 
         RenderSettings.fog = false;
         RenderSettings.ambientMode = AmbientMode.Trilight;
-        RenderSettings.ambientSkyColor = Color.white;
-        RenderSettings.ambientEquatorColor = Color.white;
-        RenderSettings.ambientGroundColor = Color.white;
+        RenderSettings.ambientSkyColor = spawn ? Color.white * 0.85f : Color.white;
+        RenderSettings.ambientEquatorColor = spawn ? Color.white * 0.68f : Color.white;
+        RenderSettings.ambientGroundColor = spawn ? Color.white * 0.5f : Color.white;
         RenderSettings.customReflectionTexture = null;
         if (Provider.isConnected)
             LevelLighting.setEnabled(isEnabled: false);
@@ -419,6 +504,7 @@ public class IconStore
 
             Texture2D assetIcon = PendingIconInfo.Asset switch
             {
+                ItemAsset or AnimalAsset or VehicleAsset or VehicleRedirectorAsset => CaptureModelIcon(PendingModel!, new Vector3(1f, 0f, 0.55f).normalized, repairAlphaFromColor: true),
                 ObjectAsset objectAsset => CaptureObjectIcon(objectAsset, PendingModel!),
                 ResourceAsset => CaptureModelIcon(PendingModel!, (PendingModel!.right + PendingModel!.forward).normalized, repairAlphaFromColor: true),
                 FoliageInstancedMeshInfoAsset => CaptureModelIcon(PendingModel!, (PendingModel!.right + PendingModel!.forward).normalized, repairAlphaFromColor: true),
@@ -439,6 +525,7 @@ public class IconStore
 
             bool createdSuccessfully = PendingIconInfo.Asset switch
             {
+                ItemAsset or VehicleAsset or VehicleRedirectorAsset or AnimalAsset => CreateSpawnPreview(PendingIconInfo.Asset, out PendingModel),
                 ObjectAsset objectAsset => CreateObjectAsset(objectAsset, out PendingModel),
                 ResourceAsset resourceAsset => CreateResourceAsset(resourceAsset, out PendingModel),
                 FoliageInstancedMeshInfoAsset foliageAsset => CreateFoliageAsset(foliageAsset, out PendingModel),
