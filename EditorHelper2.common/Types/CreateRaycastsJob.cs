@@ -10,33 +10,39 @@ namespace EditorHelper2.common.Types;
 [BurstCompile]
 public struct CreateRaycastsJob : IJobParallelFor
 {
+    [ReadOnly]
+    public NativeArray<int> PixelIndices;
+
+    [WriteOnly]
     public NativeArray<RaycastCommand> Commands;
 
-    public float ImageWidth;
-    public float ImageHeight;
+    public int StartIndex;
+    public int ImageWidth;
+
+    public float InvImageWidth;
+    public float InvImageHeight;
 
     public float CaptureWidth;
     public float CaptureHeight;
 
-    public float X;
-
     public float4x4 LocalToWorldMatrix;
+    public QueryParameters Query;
 
-    public void Execute(int y)
+    public float OffsetX;
+    public float OffsetY;
+
+    public void Execute(int index)
     {
-        Commands[4 * y + 0] = CreateCommand((float)X + 0.25f, (float)y + 0.25f);
-        Commands[4 * y + 1] = CreateCommand((float)X + 0.25f, (float)y + 0.75f);
-        Commands[4 * y + 2] = CreateCommand((float)X + 0.75f, (float)y + 0.25f);
-        Commands[4 * y + 3] = CreateCommand((float)X + 0.75f, (float)y + 0.75f);
-    }
+        int pixelIndex = PixelIndices[StartIndex + index];
+        int y = pixelIndex / ImageWidth;
+        int x = pixelIndex - y * ImageWidth;
 
-    private readonly RaycastCommand CreateCommand(float x, float y)
-    {
-        float widthOffset = x / ImageWidth;
-        float heightOffset = y / ImageHeight;
-        float3 position = new((widthOffset - 0.5f) * CaptureWidth, (heightOffset - 0.5f) * CaptureHeight, 0f);
-        float3 origin = math.transform(LocalToWorldMatrix, position);  
+        float3 localPos = new float3(
+            ((x + OffsetX) * InvImageWidth - 0.5f) * CaptureWidth,
+            ((y + OffsetY) * InvImageHeight - 0.5f) * CaptureHeight,
+            0f);
+        float3 origin = math.transform(LocalToWorldMatrix, localPos);
 
-        return new RaycastCommand(origin, math.down(), new QueryParameters(RayMasks.CHART), Level.HEIGHT);
+        Commands[index] = new RaycastCommand(origin, math.down(), Query, Level.HEIGHT);
     }
 }

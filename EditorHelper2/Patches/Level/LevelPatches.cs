@@ -302,71 +302,163 @@ public class LevelPatches
         Texture2D texture2D = new Texture2D(imageWidth, imageHeight);
         texture2D.name = "Chart";
         texture2D.hideFlags = HideFlags.HideAndDontSave;
-        SDG.Unturned.Level.SetAllObjectsAndTreesActiveForSatelliteCapture();
         GameObject terrainGO = new GameObject();
         terrainGO.layer = 20;
         #region Chart Performance Patch
         if (ExtensionManager.TryGetInstance<MapPerformanceExtension>(out _))
         {
+            // Only toggle chart relevant objects/trees, skip SMALL/DECAL/NPC/skybox/renderers as they aren't capture by the chart
+            List<(GameObject GameObject, bool OriginalActive)> toggledGameObjects = new(4096);
+            for (byte rx = 0; rx < Regions.WORLD_SIZE; rx++)
+            {
+                for (byte ry = 0; ry < Regions.WORLD_SIZE; ry++)
+                {
+                    List<LevelObject> regionObjects = LevelObjects.objects[rx, ry];
+                    for (int i = 0; i < regionObjects.Count; i++)
+                    {
+                        LevelObject levelObject = regionObjects[i];
+                        Transform? objTransform = levelObject.transform;
+                        if (objTransform == null)
+                        {
+                            continue;
+                        }
+
+                        ObjectAsset? asset = levelObject.asset;
+                        if (asset != null && (asset.type == EObjectType.SMALL || asset.type == EObjectType.DECAL || asset.type == EObjectType.NPC))
+                        {
+                            continue;
+                        }
+
+                        bool shouldBeActive = asset != null && !asset.ShouldExcludeFromSatelliteCapture && asset.chart != EObjectChart.IGNORE;
+                        GameObject objGo = objTransform.gameObject;
+                        if (objGo.activeSelf != shouldBeActive)
+                        {
+                            toggledGameObjects.Add((objGo, !shouldBeActive));
+                            objGo.SetActive(shouldBeActive);
+                        }
+                    }
+                }
+            }
+
+            List<ResourceSpawnpoint> allTrees = new(4096);
+            LevelGround.GatherAllTrees(allTrees);
+            for (int i = 0; i < allTrees.Count; i++)
+            {
+                ResourceSpawnpoint tree = allTrees[i];
+                Transform? model = tree.model;
+                if (model == null)
+                {
+                    continue;
+                }
+
+                ResourceAsset? asset = tree.asset;
+                bool shouldBeActive = asset != null && asset.holidayRestriction == ENPCHoliday.NONE && asset.chart != EObjectChart.IGNORE;
+                GameObject treeGo = model.gameObject;
+                if (treeGo.activeSelf != shouldBeActive)
+                {
+                    toggledGameObjects.Add((treeGo, !shouldBeActive));
+                    treeGo.SetActive(shouldBeActive);
+                }
+            }
             // Could be GetPixelData<Color32>() to be even faster but I am not sure if all textures will support that
             Color[] heightPixels = heightStrip.GetPixels();
             Color[] layerPixels = layerStrip.GetPixels();
 
-            Color[] pixels = new Color[imageHeight];
+            int totalPixels = imageWidth * imageHeight;
+            Color[] pixels = new Color[totalPixels];
+
+            // Snapshot water volumes into thread safe structs to avoid native transform calls per pixel
+            List<WaterVolumeData> waterVolumeList = new();
+            foreach (VolumeBase volumeBase in WaterVolumeManager.Get().EnumerateAllVolumes())
+            {
+                if (volumeBase is WaterVolume volume)
+                {
+                    waterVolumeList.Add(new WaterVolumeData(volume));
+                }
+            }
+            WaterVolumeData[] waterVolumes = waterVolumeList.ToArray();
 
             // Yes, this is faster because Unturned does has to loop through every object in a region when finding the ObjectAsset so caching is really helpful for Big Objects
             Dictionary<Transform, ObjectAsset?> transformObjectAsset = new(4096);
             Dictionary<Transform, ResourceAsset?> transformResourceAsset = new(4096); // Seems to also be faster
+            Dictionary<Transform, Road?> transformRoad = new(256);
 
-            var commands = new NativeArray<RaycastCommand>(imageHeight * 4, Allocator.TempJob);
-            var results = new NativeArray<RaycastHit>(imageHeight * 4, Allocator.TempJob);
+            const int RayBatchSize = 262144;
+            NativeArray<int> pixelIndices = new(totalPixels, Allocator.TempJob);
+            for (int i = 0; i < totalPixels; i++)
+            {
+                pixelIndices[i] = i;
+            }
+
+            NativeArray<RaycastCommand> commands = new(RayBatchSize, Allocator.TempJob);
+            NativeArray<RaycastHit> results = new(RayBatchSize, Allocator.TempJob);
             try
             {
                 Matrix4x4 matrix = SDG.Unturned.Level.satelliteCaptureTransform.localToWorldMatrix;
-                for (int x = 0; x < imageWidth; x++)
+                float invImageWidth = 1f / imageWidth;
+                float invImageHeight = 1f / imageHeight;
+                QueryParameters chartQuery = new(RayMasks.CHART);
+                (float OffsetX, float OffsetY)[] sampleOffsets =
+                [
+                    (0.25f, 0.25f),
+                    (0.25f, 0.75f),
+                    (0.75f, 0.25f),
+                    (0.75f, 0.75f)
+                ];
+
+                for (int s = 0; s < sampleOffsets.Length; s++)
                 {
-                    var createCommandsJob = new CreateRaycastsJob()
+                    (float offsetX, float offsetY) = sampleOffsets[s];
+                    for (int startIndex = 0; startIndex < totalPixels; startIndex += RayBatchSize)
                     {
-                        Commands = commands,
+                        int batchCount = Math.Min(RayBatchSize, totalPixels - startIndex);
+                        NativeArray<RaycastCommand> commandsSub = commands.GetSubArray(0, batchCount);
+                        NativeArray<RaycastHit> resultsSub = results.GetSubArray(0, batchCount);
 
-                        ImageWidth = imageWidth,
-                        ImageHeight = imageHeight,
+                        CreateRaycastsJob createCommandsJob = new()
+                        {
+                            PixelIndices = pixelIndices,
+                            Commands = commandsSub,
+                            StartIndex = startIndex,
+                            ImageWidth = imageWidth,
+                            InvImageWidth = invImageWidth,
+                            InvImageHeight = invImageHeight,
+                            CaptureWidth = captureWidth,
+                            CaptureHeight = captureHeight,
+                            LocalToWorldMatrix = matrix,
+                            Query = chartQuery,
+                            OffsetX = offsetX,
+                            OffsetY = offsetY
+                        };
 
-                        CaptureWidth = captureWidth,
-                        CaptureHeight = captureHeight,
+                        JobHandle createHandle = createCommandsJob.Schedule(batchCount, 256);
+                        RaycastCommand.ScheduleBatch(commandsSub, resultsSub, 256, createHandle).Complete();
 
-                        X = x,
-                        
-                        LocalToWorldMatrix = matrix
-                    };
-
-                    createCommandsJob.Schedule(imageHeight, 16).Complete();
-
-                    RaycastCommand.ScheduleBatch(commands, results, 64).Complete();
-
-                    for (int y = 0; y < imageHeight; y++)
-                    {
-                        RaycastHit hit1 = results[4 * y + 0];
-                        RaycastHit hit2 = results[4 * y + 1];
-                        RaycastHit hit3 = results[4 * y + 2];
-                        RaycastHit hit4 = results[4 * y + 3];
-
-                        Color color =
-                            GetColorFromHit(ref hit1) * 0.25f +
-                            GetColorFromHit(ref hit2) * 0.25f +
-                            GetColorFromHit(ref hit3) * 0.25f +
-                            GetColorFromHit(ref hit4) * 0.25f;
-
-                        color.a = 1f;
-                        pixels[y] = color;
+                        for (int i = 0; i < batchCount; i++)
+                        {
+                            RaycastHit hit = resultsSub[i];
+                            int pixelIndex = startIndex + i;
+                            pixels[pixelIndex] += GetColorFromHit(ref hit) * 0.25f;
+                        }
                     }
-                    texture2D.SetPixels(x, 0, 1, imageHeight, pixels);
                 }
+
+                for (int i = 0; i < totalPixels; i++)
+                {
+                    pixels[i].a = 1f;
+                }
+                texture2D.SetPixels(pixels);
             }
             finally
             {
+                pixelIndices.Dispose();
                 commands.Dispose();
                 results.Dispose();
+                for (int i = 0; i < toggledGameObjects.Count; i++)
+                {
+                    (GameObject go, bool originalActive) = toggledGameObjects[i];
+                    go.SetActive(originalActive);
+                }
             }
 
             Color GetColorFromHit(ref RaycastHit hit)
@@ -411,7 +503,35 @@ public class LevelPatches
 
                 if (layerIndex == LayerMasks.GROUND)
                 {
-                    if (WaterUtility.isPointUnderwater(point)) return heightPixels[0];
+                    for (int v = 0; v < waterVolumes.Length; v++)
+                    {
+                        WaterVolumeData volume = waterVolumes[v];
+                        if (point.x < volume.BoundsMin.x || point.x > volume.BoundsMax.x ||
+                            point.y < volume.BoundsMin.y || point.y > volume.BoundsMax.y ||
+                            point.z < volume.BoundsMin.z || point.z > volume.BoundsMax.z)
+                        {
+                            continue;
+                        }
+
+                        if (volume.IsSphere)
+                        {
+                            float dx = point.x - volume.Center.x;
+                            float dy = point.y - volume.Center.y;
+                            float dz = point.z - volume.Center.z;
+                            if (dx * dx + dy * dy + dz * dz < volume.SqrRadius)
+                            {
+                                return heightPixels[0];
+                            }
+                        }
+                        else
+                        {
+                            Vector3 localPos = volume.WorldToLocal.MultiplyPoint3x4(point);
+                            if (Math.Abs(localPos.x) < 0.5f && Math.Abs(localPos.y) < 0.5f && Math.Abs(localPos.z) < 0.5f)
+                            {
+                                return heightPixels[0];
+                            }
+                        }
+                    }
 
                     float num4 = Mathf.InverseLerp(terrainMinHeight, terrainMaxHeight, point.y);
                     return heightPixels[(int)(num4 * (float)(heightStrip.width - 1)) + 1];
@@ -426,23 +546,28 @@ public class LevelPatches
                 Transform? transform = hit.transform;
                 if (transform == null) return objectChart;
                 
-                if (!transformObjectAsset.TryGetValue(transform.root, out ObjectAsset? objectAsset))
+                Transform root = transform.root;
+                if (!transformObjectAsset.TryGetValue(root, out ObjectAsset? objectAsset))
                 {
                     objectAsset = LevelObjects.getAsset(transform);
-                    if (objectAsset != null) transformObjectAsset.Add(transform.root, objectAsset);
+                    transformObjectAsset.Add(root, objectAsset);
                 }
                 if (objectAsset != null) objectChart = objectAsset.chart;
                 else
                 {
-                    if (!transformResourceAsset.TryGetValue(transform.root, out ResourceAsset? resourceAsset))
+                    if (!transformResourceAsset.TryGetValue(root, out ResourceAsset? resourceAsset))
                     {
                         resourceAsset = LevelGround.FindResourceSpawnpointByTransform(transform)?.asset;
-                        if (resourceAsset != null) transformResourceAsset.Add(transform.root, resourceAsset);
+                        transformResourceAsset.Add(root, resourceAsset);
                     }
                     if (resourceAsset != null) objectChart = resourceAsset.chart;
                     else if (transform.gameObject.layer == LayerMasks.ENVIRONMENT)
                     {
-                        Road? road = LevelRoads.FindRoadByRootTransform(transform.root);
+                        if (!transformRoad.TryGetValue(root, out Road? road))
+                        {
+                            road = LevelRoads.FindRoadByRootTransform(root);
+                            transformRoad.Add(root, road);
+                        }
                         if (road != null) objectChart = road.GetChartMode();
                     }
                 }
@@ -457,6 +582,7 @@ public class LevelPatches
         }
         else
         {
+            SDG.Unturned.Level.SetAllObjectsAndTreesActiveForSatelliteCapture();
             for (int i = 0; i < imageWidth; i++)
             {
                 for (int j = 0; j < imageHeight; j++)
@@ -467,11 +593,11 @@ public class LevelPatches
                     texture2D.SetPixel(i, j, color);
                 }
             }
+            SDG.Unturned.Level.RestorePreCaptureState();
         }
         #endregion
 
         texture2D.Apply();
-        SDG.Unturned.Level.RestorePreCaptureState();
         byte[] bytes = texture2D.EncodeToPNG();
         ReadWrite.writeBytes(SDG.Unturned.Level.info.path + "/Chart.png", useCloud: false, usePath: false, bytes);
         Object.DestroyImmediate(texture2D);
@@ -481,46 +607,46 @@ public class LevelPatches
 
         Color GetColor(float x, float y)
         {
-            float num = x / (float)imageWidth;
-            float num2 = y / (float)imageHeight;
-            Vector3 position2 = new Vector3((num - 0.5f) * captureWidth, (num2 - 0.5f) * captureHeight, 0f);
-            Vector3 vector2 = SDG.Unturned.Level.satelliteCaptureTransform.TransformPoint(position2);
-            SDG.Unturned.Level.FindChartHit(vector2, out EObjectChart chart, out RaycastHit hit);
+            float normalizedX = x / (float)imageWidth;
+            float normalizedY = y / (float)imageHeight;
+            Vector3 localPosition = new Vector3((normalizedX - 0.5f) * captureWidth, (normalizedY - 0.5f) * captureHeight, 0f);
+            Vector3 worldPosition = SDG.Unturned.Level.satelliteCaptureTransform.TransformPoint(localPosition);
+            SDG.Unturned.Level.FindChartHit(worldPosition, out EObjectChart chart, out RaycastHit hit);
             Transform transform = hit.transform;
             Vector3 point = hit.point;
             if (transform == null)
             {
                 transform = terrainGO.transform;
-                point = vector2;
-                point.y = LevelGround.getHeight(vector2);
+                point = worldPosition;
+                point.y = LevelGround.getHeight(worldPosition);
             }
 
-            int num3 = transform.gameObject.layer;
+            int layer = transform.gameObject.layer;
             switch (chart)
             {
                 case EObjectChart.GROUND:
-                    num3 = 20;
+                    layer = LayerMasks.GROUND;
                     break;
                 case EObjectChart.HIGHWAY:
-                    num3 = 0;
+                    layer = 0;
                     break;
                 case EObjectChart.ROAD:
-                    num3 = 1;
+                    layer = 1;
                     break;
                 case EObjectChart.STREET:
-                    num3 = 2;
+                    layer = 2;
                     break;
                 case EObjectChart.PATH:
-                    num3 = 3;
+                    layer = 3;
                     break;
                 case EObjectChart.LARGE:
-                    num3 = 15;
+                    layer = LayerMasks.LARGE;
                     break;
                 case EObjectChart.MEDIUM:
-                    num3 = 16;
+                    layer = LayerMasks.MEDIUM;
                     break;
                 case EObjectChart.CLIFF:
-                    num3 = 4;
+                    layer = 4;
                     break;
             }
 
@@ -529,18 +655,18 @@ public class LevelPatches
                 return heightStrip.GetPixel(0, 0);
             }
 
-            if (num3 == 20)
+            if (layer == LayerMasks.GROUND)
             {
                 if (WaterUtility.isPointUnderwater(point))
                 {
                     return heightStrip.GetPixel(0, 0);
                 }
 
-                float num4 = Mathf.InverseLerp(terrainMinHeight, terrainMaxHeight, point.y);
-                return heightStrip.GetPixel((int)(num4 * (float)(heightStrip.width - 1)) + 1, 0);
+                float sample = Mathf.InverseLerp(terrainMinHeight, terrainMaxHeight, point.y);
+                return heightStrip.GetPixel((int)(sample * (float)(heightStrip.width - 1)) + 1, 0);
             }
 
-            return layerStrip.GetPixel(num3, 0);
+            return layerStrip.GetPixel(layer, 0);
         }
 
         return false;
